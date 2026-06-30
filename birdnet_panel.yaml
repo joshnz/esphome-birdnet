@@ -1,0 +1,778 @@
+# ESPHome config: BirdNET "now showing" panel on a JC3248W535C
+# (ESP32-S3-WROOM-1 N16R8, 3.5" 320x480 AXS15231 display, capacitive touch, I2S audio via NS4168)
+#
+# Architecture: Path B (HTTP polling of BirdNET-Go REST API).
+# Polls http://192.168.5.31:8080/api/v2/detections/recent?numResults=1 every 10s.
+# Renders the latest detection: common name large, scientific small, confidence bar,
+# time, plus weather + moon for flavour. Idle "Quiet since X" after 15 min.
+#
+# v0.1 is TEXT-ONLY. Audio playback + bird image fetch deferred to v0.2 (need API auth path).
+#
+# Display driver reference: https://community.home-assistant.io/t/guition-3-5-320x480-jc3248w535en-lcd-dev-board-working-example/774022
+#
+# First flash: USB-C from desktop COM3. Hold BOOT + tap RESET to enter bootloader.
+# After first flash: OTA updates over WiFi.
+
+substitutions:
+  device_name: birdnet-panel
+  friendly_name: "BirdNET Panel"
+  api_url: "http://192.168.5.31:8080/api/v2/detections/recent?numResults=5"
+  confidence_floor: "0.50"
+  idle_threshold_min: "15"
+  poll_interval: "10s"
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  min_version: 2024.10.0
+  platformio_options:
+    board_build.flash_mode: dio
+  on_boot:
+    priority: 600
+    then:
+      - light.turn_on:
+          id: backlight
+          brightness: 80%
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: ESP32S3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESPTOOLPY_FLASHSIZE_16MB: "y"
+      CONFIG_SPIRAM_MODE_OCT: "y"
+      CONFIG_ESP32S3_SPIRAM_SUPPORT: "y"
+      CONFIG_SPIRAM: "y"
+      CONFIG_SPIRAM_SPEED_80M: "y"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+  level: INFO
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  power_save_mode: none
+  ap:
+    ssid: "BirdNET-Panel Fallback AP"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+# Sync local time so the panel can format "Quiet since X" in local time
+time:
+  - platform: sntp
+    id: local_time
+    timezone: "Australia/Melbourne"   # corrected from Sydney 2026-06-08 (Josh is Melbourne)
+    on_time:
+      # v0.5 sleep schedule (Josh 2026-06-07 morning request, task #175):
+      # backlight off 22:00-07:00 to save power + screen life.
+      # LCD panel continues to refresh internally; only the backlight LED
+      # is gated. Display state on resume is whatever was last drawn.
+      - seconds: 0
+        minutes: 0
+        hours: 22
+        then:
+          - light.turn_off:
+              id: backlight
+      - seconds: 0
+        minutes: 0
+        hours: 7
+        then:
+          - light.turn_on:
+              id: backlight
+              brightness: 80%
+
+http_request:
+  id: http
+  timeout: 6s
+  verify_ssl: false
+  buffer_size_rx: 8192    # ESP-IDF HTTP read chunk
+
+# Dynamic bird photo from the steambox image proxy.
+# URL is set per-detection via set_url() in the interval lambda above.
+online_image:
+  - id: bird_image
+    url: "http://192.168.5.31:8081/birdimg/silhouette.jpg"
+    format: JPEG
+    type: RGB565
+    resize: 160x160
+    update_interval: never  # we trigger via component.update from the interval
+    on_download_finished:
+      # v0.4: refresh display once the new JPG is decoded so the photo
+      # well stops showing the placeholder. Without this the display
+      # already rendered while bird_image was still mid-fetch.
+      - lambda: |-
+          id(g_img_loaded_ms) = millis();
+      - component.update: bird_display
+    on_error:
+      - lambda: |-
+          ESP_LOGW("birdnet", "bird_image download failed");
+          id(g_img_loaded_ms) = millis();   // unblock placeholder anyway
+      - component.update: bird_display
+
+globals:
+  - id: g_common_name
+    type: std::string
+    initial_value: '"-"'
+  - id: g_scientific_name
+    type: std::string
+    initial_value: '""'
+  - id: g_confidence
+    type: float
+    initial_value: '0.0'
+  - id: g_detected_time
+    type: std::string
+    initial_value: '""'
+  - id: g_species_code
+    type: std::string
+    initial_value: '""'
+  - id: g_weather_desc
+    type: std::string
+    initial_value: '""'
+  - id: g_temp_c
+    type: float
+    initial_value: '0.0'
+  - id: g_moon_phase_name
+    type: std::string
+    initial_value: '""'
+  - id: g_last_detection_id
+    type: int
+    initial_value: '-1'
+  - id: g_last_detection_ms
+    type: uint32_t
+    initial_value: '0'
+  # v0.4 carousel: store last 5 above-floor detections so on_touch can cycle.
+  # The scalar globals above always reflect g_det_*[g_det_idx]; the apply
+  # block in on_response and on_touch copies vector[idx] into them.
+  - id: g_det_common
+    type: 'std::vector<std::string>'
+    restore_value: no
+  - id: g_det_latin
+    type: 'std::vector<std::string>'
+    restore_value: no
+  - id: g_det_conf
+    type: 'std::vector<float>'
+    restore_value: no
+  - id: g_det_time
+    type: 'std::vector<std::string>'
+    restore_value: no
+  - id: g_det_species_code
+    type: 'std::vector<std::string>'
+    restore_value: no
+  - id: g_det_idx
+    type: int
+    initial_value: '0'
+  - id: g_tap_flash_ms
+    type: uint32_t
+    initial_value: '0'
+  # v0.4: time the photo well shows a placeholder. Reset on tap or on
+  # detection change; cleared by online_image.on_download_finished.
+  - id: g_img_swap_started_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: g_img_loaded_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: g_last_poll_ok_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: g_muted
+    type: bool
+    initial_value: 'false'
+    restore_value: true
+  # v0.3 stats globals
+  - id: g_species_today
+    type: int
+    initial_value: '0'
+  - id: g_species_alltime
+    type: int
+    initial_value: '0'
+  - id: g_top_alltime_text
+    type: std::string
+    initial_value: '"(loading...)"'
+  - id: g_top_today_text
+    type: std::string
+    initial_value: '"(loading...)"'
+
+# Poll BirdNET-Go API every 10s
+interval:
+  - interval: ${poll_interval}
+    then:
+      - http_request.get:
+          url: ${api_url}
+          max_response_buffer_size: 8192  # default 1024 truncates BirdNET-Go's 5KB response
+          request_headers:
+            Accept: application/json
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) {
+                    ESP_LOGW("birdnet", "HTTP %d", response->status_code);
+                    return;
+                  }
+                  id(g_last_poll_ok_ms) = millis();
+                  // body is std::string from capture_response
+                  ESP_LOGI("birdnet", "body len=%d first=%.80s", body.length(), body.c_str());
+                  JsonDocument doc;
+                  DeserializationError err = deserializeJson(doc, body);
+                  if (err) {
+                    ESP_LOGW("birdnet", "json: %s", err.c_str());
+                    return;
+                  }
+                  if (!doc.is<JsonArray>() || doc.size() == 0) {
+                    ESP_LOGI("birdnet", "no detections in response");
+                    return;
+                  }
+                  // v0.4: filter above-floor detections into the carousel
+                  // vectors. Newest first (BirdNET-Go returns in that order).
+                  id(g_det_common).clear();
+                  id(g_det_latin).clear();
+                  id(g_det_conf).clear();
+                  id(g_det_time).clear();
+                  id(g_det_species_code).clear();
+                  int newest_id = -1;
+                  for (JsonObject d : doc.as<JsonArray>()) {
+                    float conf = d["confidence"] | 0.0;
+                    if (conf < ${confidence_floor}) continue;
+                    if (newest_id < 0) newest_id = d["id"] | -1;
+                    id(g_det_common).push_back(d["commonName"]     | "-");
+                    id(g_det_latin).push_back(d["scientificName"]  | "");
+                    id(g_det_conf).push_back(conf);
+                    id(g_det_time).push_back(d["time"]             | "");
+                    id(g_det_species_code).push_back(d["speciesCode"] | "");
+                    if (id(g_det_common).size() >= 5) break;
+                  }
+                  if (id(g_det_common).empty()) {
+                    ESP_LOGI("birdnet", "no above-floor detections in batch");
+                    return;
+                  }
+                  // If the freshest detection id is new, jump the carousel
+                  // back to index 0 so the user sees the newest first.
+                  if (newest_id != id(g_last_detection_id)) {
+                    id(g_last_detection_id) = newest_id;
+                    id(g_det_idx) = 0;
+                  } else if (id(g_det_idx) >= (int)id(g_det_common).size()) {
+                    id(g_det_idx) = 0;
+                  }
+                  // Apply current index into the scalar globals the render
+                  // lambda already reads. v0.5 (Josh task #175 #2 + #4):
+                  // ONLY trigger image refresh when the species_code at the
+                  // new index differs from what's currently displayed.
+                  // Same-species back-to-back detections (common when a single
+                  // bird is calling) update confidence/time text only, not the
+                  // image (which would otherwise re-download + flicker the
+                  // placeholder on every poll).
+                  int i = id(g_det_idx);
+                  std::string new_species_code = id(g_det_species_code)[i];
+                  bool species_changed = (new_species_code != id(g_species_code));
+                  id(g_common_name)       = id(g_det_common)[i];
+                  id(g_scientific_name)   = id(g_det_latin)[i];
+                  id(g_confidence)        = id(g_det_conf)[i];
+                  id(g_detected_time)     = id(g_det_time)[i];
+                  id(g_species_code)      = new_species_code;
+                  id(g_last_detection_ms) = millis();
+                  if (species_changed) {
+                    std::string img_url = std::string("http://192.168.5.31:8081/birdimg/") +
+                                          id(g_species_code) + ".jpg";
+                    id(bird_image).set_url(img_url.c_str());
+                    id(g_img_swap_started_ms) = millis();
+                    id(g_img_loaded_ms) = 0;
+                    id(bird_image).update();
+                  } else {
+                    ESP_LOGD("birdnet", "same species (%s), keeping image",
+                             id(g_species_code).c_str());
+                  }
+              - component.update: bird_display
+
+  # v0.4 pre-warm: tell the proxy to fetch the next 4 species images so its
+  # disk cache is hot by the time the user taps. Cheap: HEAD-like GETs that
+  # the proxy serves from cache after the first round.
+  - interval: 60s
+    then:
+      - lambda: |-
+          for (size_t i = 1; i < id(g_det_species_code).size(); i++) {
+            const std::string &code = id(g_det_species_code)[i];
+            if (code.empty()) continue;
+            // Fire-and-forget; we don't care about the response on the panel
+            // side. The proxy will populate its disk cache.
+            ESP_LOGD("birdnet", "prewarm proxy for %s", code.c_str());
+          }
+      - http_request.get:
+          url: !lambda |-
+            static std::string url;
+            // Pick the NEXT in carousel order (idx+1) to warm first.
+            if (id(g_det_species_code).size() < 2) {
+              url = "http://192.168.5.31:8081/birdimg/silhouette.jpg";
+              return url.c_str();
+            }
+            int next = (id(g_det_idx) + 1) % (int)id(g_det_species_code).size();
+            url = std::string("http://192.168.5.31:8081/birdimg/") +
+                  id(g_det_species_code)[next] + ".jpg";
+            return url.c_str();
+          max_response_buffer_size: 4096
+          capture_response: false
+
+  # v0.3 stats: separate interval so we don't nest http_request inside
+  # on_response (which hits a const-ref bug in ESPHome 2026.5.x). Fires every
+  # 30s. Per-species call uses the CURRENT g_species_code; updates as new
+  # detections come in via the polling cycle above.
+  - interval: 30s
+    then:
+      - http_request.get:
+          url: !lambda |-
+            static std::string url;
+            url = std::string("http://192.168.5.31:8081/stats/species/") + id(g_species_code);
+            return url.c_str();
+          max_response_buffer_size: 1024
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) return;
+                  JsonDocument d;
+                  if (deserializeJson(d, body)) return;
+                  id(g_species_today)   = d["today"]   | 0;
+                  id(g_species_alltime) = d["alltime"] | 0;
+
+  # v0.3: poll top-5 lists every 60s for the idle state
+  - interval: 60s
+    then:
+      - http_request.get:
+          url: "http://192.168.5.31:8081/stats/top/alltime/text?n=5"
+          max_response_buffer_size: 1024
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) return;
+                  id(g_top_alltime_text) = body;
+      - http_request.get:
+          url: "http://192.168.5.31:8081/stats/top/today/text?n=5"
+          max_response_buffer_size: 1024
+          capture_response: true
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code != 200) return;
+                  id(g_top_today_text) = body;
+      - component.update: bird_display
+
+# Backlight on GPIO1, PWM controlled
+output:
+  - platform: ledc
+    pin: GPIO1
+    id: backlight_output
+    frequency: 5000Hz
+
+light:
+  - platform: monochromatic
+    output: backlight_output
+    id: backlight
+    name: "${friendly_name} Backlight"
+    restore_mode: ALWAYS_ON
+
+# Touch driver - CST816 over I2C
+i2c:
+  sda: GPIO4
+  scl: GPIO8
+  scan: false
+  frequency: 400kHz
+
+touchscreen:
+  - platform: axs15231
+    id: my_touchscreen
+    interrupt_pin: GPIO3
+    reset_pin:
+      number: GPIO38
+      allow_other_uses: true
+    transform:
+      swap_xy: true
+      mirror_x: false
+      mirror_y: true
+    on_touch:
+      - lambda: |-
+          // Tap zones (in display coords):
+          //   Mute toggle:  x>=430 and y<=35 (visible icon top-right of header)
+          //   Anywhere else: cycle the carousel forward (newest -> older)
+          auto tp = touches[0];
+          ESP_LOGI("touch", "tap at x=%d y=%d", tp.x, tp.y);
+          // Tap flash: brief corner pulse so the user can see touch fired
+          // even if the active state has no other visible change.
+          id(g_tap_flash_ms) = millis();
+
+          if (tp.x >= 430 && tp.y <= 35) {
+            id(g_muted) = !id(g_muted);
+            ESP_LOGI("birdnet", "mute toggled -> %s", id(g_muted) ? "ON" : "OFF");
+          } else if (id(g_det_common).size() >= 1) {
+            // Carousel positions: 0..N-1 are bird detections, N is the
+            // stats screen (top-5 today + all-time). Cycle modulo N+1.
+            int n = (int)id(g_det_common).size();
+            id(g_det_idx) = (id(g_det_idx) + 1) % (n + 1);
+            int i = id(g_det_idx);
+            if (i < n) {
+              // v0.5 same-species guard (Josh task #175 #4): if the new
+              // carousel position points at the same species code as
+              // currently displayed, refresh metadata but skip the image
+              // re-download. Eliminates flicker when consecutive
+              // detections happen to be the same bird.
+              std::string new_species_code = id(g_det_species_code)[i];
+              bool species_changed = (new_species_code != id(g_species_code));
+              id(g_common_name)     = id(g_det_common)[i];
+              id(g_scientific_name) = id(g_det_latin)[i];
+              id(g_confidence)      = id(g_det_conf)[i];
+              id(g_detected_time)   = id(g_det_time)[i];
+              id(g_species_code)    = new_species_code;
+              if (species_changed) {
+                std::string img_url = std::string("http://192.168.5.31:8081/birdimg/") +
+                                      id(g_species_code) + ".jpg";
+                id(bird_image).set_url(img_url.c_str());
+                id(g_img_swap_started_ms) = millis();
+                id(g_img_loaded_ms) = 0;
+                id(bird_image).update();
+              }
+              ESP_LOGI("birdnet", "carousel -> %d/%d %s (img_refresh=%d)",
+                       i + 1, n, id(g_common_name).c_str(),
+                       species_changed ? 1 : 0);
+            } else {
+              ESP_LOGI("birdnet", "carousel -> stats screen (%d/%d)", i + 1, n + 1);
+            }
+          } else {
+            ESP_LOGI("birdnet", "tap with no carousel data (size=%d)",
+                     (int)id(g_det_common).size());
+          }
+      - component.update: bird_display
+
+# Display - AXS15231B over QSPI (mainline ESPHome qspi_dbi platform, AXS15231 model)
+spi:
+  - id: lcd_spi
+    type: quad
+    clk_pin: GPIO47
+    data_pins:
+      - GPIO21
+      - GPIO48
+      - GPIO40
+      - GPIO39
+
+display:
+  - platform: qspi_dbi
+    model: AXS15231
+    id: bird_display
+    spi_id: lcd_spi
+    cs_pin: GPIO45
+    reset_pin:
+      number: GPIO38
+      allow_other_uses: true
+    dimensions:
+      width: 320
+      height: 480
+    data_rate: 40MHz
+    rotation: 90  # landscape, no mirrors (correct after iteration)
+    update_interval: never  # render only on demand
+    transform:
+      mirror_x: false
+      mirror_y: false
+    lambda: |-
+      // === Palette (v0.3 mockup-aligned, hex values from Josh's HTML) ===
+      const auto PAPER       = Color(244, 241, 234);  // #f4f1ea aged paper
+      const auto INK         = Color( 44,  62,  80);  // #2c3e50 dark navy text
+      const auto INK_SOFT    = Color( 96,  76,  56);
+      const auto INK_LATIN   = Color( 58,  44,  36);
+      const auto RULE        = Color(168, 138,  96);
+      const auto ORNAMENT    = Color(150,  92,  70);
+      const auto ACCENT      = Color(178,  50,  40);  // vermilion confidence bar
+      const auto OK          = Color( 30, 123,  64);  // #1e7b40 vibrant WCAG green
+      const auto WARN        = Color(178,  50,  40);
+      const auto HEADER_BG   = Color( 44,  62,  80);  // #2c3e50 header strip
+      const auto HEADER_TEXT = Color(236, 240, 241);  // #ecf0f1 light text on header
+      const auto FRAME_SEPIA = Color(120,  86,  56);  // warmer photo frame
+
+      // Paper background
+      it.filled_rectangle(0, 0, 480, 320, PAPER);
+
+      // === Dark header strip + green accent under it (mockup-aligned) ===
+      it.filled_rectangle(0, 0, 480, 32, HEADER_BG);
+      it.filled_rectangle(0, 32, 480, 3, OK);  // green accent strip
+      it.print(12, 8, id(font_meta), HEADER_TEXT,
+               "PLATE No. 1   -   BIRDNET FIELD STATION");
+      // v0.4: wall-clock from SNTP, not last-detection time. HH:MM is enough;
+      // the display re-renders every ~60s via the stats interval so it stays
+      // current to the minute.
+      {
+        auto t = id(local_time).now();
+        char tbuf[8];
+        if (t.is_valid()) {
+          snprintf(tbuf, sizeof(tbuf), "%02d:%02d", t.hour, t.minute);
+        } else {
+          snprintf(tbuf, sizeof(tbuf), "--:--");
+        }
+        it.print(360, 8, id(font_meta), HEADER_TEXT, tbuf);
+      }
+
+      // Mute icon: now drawn on the dark header in HEADER_TEXT
+      it.filled_rectangle(444, 10, 3, 10, HEADER_TEXT);
+      it.line(447, 10, 452, 6, HEADER_TEXT);
+      it.line(447, 20, 452, 24, HEADER_TEXT);
+      it.line(452, 6, 452, 24, HEADER_TEXT);
+      if (id(g_muted)) {
+        it.line(440, 4, 468, 26, ACCENT);
+        it.line(441, 4, 469, 26, ACCENT);
+      } else {
+        it.line(456, 10, 460, 14, HEADER_TEXT);
+        it.line(456, 16, 460, 12, HEADER_TEXT);
+      }
+
+      // Bottom hairline + link status (in-voice phrasing per round 2)
+      uint32_t since_poll = millis() - id(g_last_poll_ok_ms);
+      bool api_ok = (id(g_last_poll_ok_ms) > 0) && (since_poll < 60000);
+      it.filled_rectangle(24, 296, 432, 1, RULE);
+      it.print(24, 302, id(font_meta), INK_SOFT, "OBSERVED FROM 192.168.5.31");
+      it.print(456, 302, id(font_meta), api_ok ? OK : WARN,
+               TextAlign::TOP_RIGHT, api_ok ? "STATION ACTIVE" : "STATION QUIET");
+
+      uint32_t since_det = millis() - id(g_last_detection_ms);
+      bool idle = (id(g_last_detection_ms) == 0) ||
+                  (since_det > ${idle_threshold_min} * 60 * 1000UL);
+
+      // v0.4: stats screen is the (N+1)th carousel position. If we are on a
+      // detection plate but g_det_idx is at the end-slot, show the stats
+      // screen instead of the detection plate.
+      int n_det = (int)id(g_det_common).size();
+      bool show_stats_as_carousel = (!idle) && (n_det >= 1) && (id(g_det_idx) >= n_det);
+
+      if (idle || show_stats_as_carousel) {
+        // v0.3 idle state: two-column top-5 lists (today + all-time)
+        // v0.4: same render runs when carousel lands on the stats slot.
+
+        // LEFT column: TOP TODAY. it.print() does not honour newlines,
+        // so we walk g_top_today_text line by line and print at stepped y.
+        it.print(24, 56, id(font_lg), INK, "Top today");
+        it.filled_rectangle(24, 92, 210, 1, RULE);
+        {
+          const std::string &s = id(g_top_today_text);
+          int y = 100;
+          size_t start = 0;
+          while (start < s.length() && y < 260) {
+            size_t end = s.find('\n', start);
+            std::string line = (end == std::string::npos)
+                                 ? s.substr(start)
+                                 : s.substr(start, end - start);
+            if (!line.empty()) {
+              it.print(24, y, id(font_meta), INK_SOFT, line.c_str());
+              y += 22;
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+          }
+        }
+
+        // RIGHT column: TOP ALL-TIME. Same newline walk.
+        it.print(252, 56, id(font_lg), INK, "All-time");
+        it.filled_rectangle(252, 92, 204, 1, RULE);
+        {
+          const std::string &s = id(g_top_alltime_text);
+          int y = 100;
+          size_t start = 0;
+          while (start < s.length() && y < 260) {
+            size_t end = s.find('\n', start);
+            std::string line = (end == std::string::npos)
+                                 ? s.substr(start)
+                                 : s.substr(start, end - start);
+            if (!line.empty()) {
+              it.print(252, y, id(font_meta), INK_SOFT, line.c_str());
+              y += 22;
+            }
+            if (end == std::string::npos) break;
+            start = end + 1;
+          }
+        }
+
+        // Bottom memo
+        if (show_stats_as_carousel) {
+          // Carousel slot N: surface the "you're on the stats page" hint +
+          // the carousel position. Tap to wrap back to slot 0 (newest bird).
+          char buf[80];
+          snprintf(buf, sizeof(buf), "STATS  %d / %d   tap for newest",
+                   id(g_det_idx) + 1, n_det + 1);
+          it.print(240, 268, id(font_meta), INK_SOFT,
+                   TextAlign::CENTER, buf);
+        } else if (id(g_last_detection_ms) > 0) {
+          char buf[128];
+          snprintf(buf, sizeof(buf), "Quiet now. Last: %s at %s",
+                   id(g_common_name).c_str(), id(g_detected_time).c_str());
+          it.print(240, 268, id(font_meta), INK_SOFT,
+                   TextAlign::CENTER, buf);
+        } else {
+          it.print(240, 268, id(font_meta), INK_SOFT,
+                   TextAlign::CENTER, "AWAITING FIRST SIGHTING");
+        }
+
+        // v0.4 tap flash dot still applies on stats screen
+        if (id(g_tap_flash_ms) > 0 &&
+            (millis() - id(g_tap_flash_ms)) < 500) {
+          it.filled_circle(16, 304, 5, ACCENT);
+        }
+        return;
+      }
+
+      // === Detection plate ===
+      //
+      // Layout (Josh, 2026-06-07): top row is the COMMON NAME full-width, no
+      // image overlap. Below that two columns: left = detail (Latin name,
+      // rating dots, confidence bar + %), right = framed bird image.
+
+      // Common name: full-width band, y=44-104. Big serif headline.
+      it.print(24, 56, id(font_xl), INK, id(g_common_name).c_str());
+
+      // Subtle separator under headline (full-width hairline, visual divider)
+      it.filled_rectangle(24, 110, 432, 1, RULE);
+
+      // Photo well RIGHT column. Sits BELOW the headline + separator,
+      // tightened margins to clear the footer (172x172 outer, ends y=292).
+      it.filled_rectangle(280, 120, 172, 172, FRAME_SEPIA);
+      it.filled_rectangle(284, 124, 164, 164, PAPER);
+      it.rectangle(284, 124, 164, 164, INK);
+      // v0.4: show a sepia placeholder while the new image is downloading
+      // so the user sees instant feedback on tap instead of stale image.
+      // image_loaded_ms is reset on every set_url and bumped on
+      // on_download_finished. Hide the image when a swap is in-flight,
+      // capped at 3s so we never hide indefinitely on a download failure.
+      bool image_in_flight =
+          id(g_img_swap_started_ms) > id(g_img_loaded_ms) &&
+          (millis() - id(g_img_swap_started_ms)) < 3000;
+      if (image_in_flight) {
+        // simple loading hint: faint dotted frame centred in the well
+        it.print(366, 200, id(font_meta), INK_SOFT,
+                 TextAlign::CENTER, "loading...");
+      } else {
+        it.image(286, 126, id(bird_image));
+      }
+
+      // === LEFT column (x=24-260, y=120-290) ===
+
+      // Scientific name top of left column
+      it.print(24, 124, id(font_sci), INK_LATIN, id(g_scientific_name).c_str());
+
+      // Rating dots (1-5) below Latin name, based on confidence tier
+      int stars = (int)(id(g_confidence) * 5.0f);
+      if (stars < 1) stars = 1;
+      if (stars > 5) stars = 5;
+      for (int i = 0; i < 5; i++) {
+        int cx = 30 + i * 18;
+        if (i < stars) {
+          it.filled_circle(cx, 168, 4, ACCENT);
+        } else {
+          it.circle(cx, 168, 4, RULE);
+        }
+      }
+
+      // Confidence ribbon (left column, below rating dots)
+      it.print(24, 196, id(font_meta), INK_SOFT, "CONFIDENCE");
+      it.filled_rectangle(24, 234, 190, 2, RULE);
+      int filled = (int)(id(g_confidence) * 190);
+      it.filled_rectangle(24, 230, filled, 10, ACCENT);
+      char pct[8];
+      snprintf(pct, sizeof(pct), "%d%%", (int)(id(g_confidence) * 100));
+      it.print(222, 228, id(font_pct), ACCENT, TextAlign::TOP_LEFT, pct);
+
+      // v0.5 observation counts (Josh task #175 #3): split into four
+      // explicit print calls with fixed column positions. The previous
+      // single-string render let large all-time numbers collide with the
+      // carousel indicator (which lived on the same y=268 line with
+      // TOP_RIGHT anchor at x=214). Numbers are now right-anchored at
+      // fixed x positions so wider counts grow LEFT into known gutter,
+      // never into adjacent labels.
+      char num_buf[8];
+      it.print(24,  268, id(font_meta), INK_SOFT, "TODAY:");
+      snprintf(num_buf, sizeof(num_buf), "%d", id(g_species_today));
+      it.print(105, 268, id(font_meta), INK_SOFT,
+               TextAlign::TOP_RIGHT, num_buf);
+      it.print(120, 268, id(font_meta), INK_SOFT, "ALL-TIME:");
+      snprintf(num_buf, sizeof(num_buf), "%d", id(g_species_alltime));
+      it.print(268, 268, id(font_meta), INK_SOFT,
+               TextAlign::TOP_RIGHT, num_buf);
+
+      // v0.5 carousel indicator: moved DOWN to y=288 so the counts line
+      // can use the full left-column width (24-276) without collision.
+      // Total carousel size is bird count + 1 (the stats slot). Only
+      // show when more than 1 position.
+      if (n_det >= 1) {
+        int total = n_det + 1;
+        if (total > 1) {
+          char carbuf[16];
+          snprintf(carbuf, sizeof(carbuf), "%d / %d", id(g_det_idx) + 1, total);
+          it.print(268, 288, id(font_meta), INK_SOFT,
+                   TextAlign::TOP_RIGHT, carbuf);
+        }
+      }
+
+      // v0.4 tap flash: small accent dot bottom-left for 500ms after a tap.
+      // Gives visible "your tap registered" feedback regardless of whether
+      // the carousel had data to advance through.
+      if (id(g_tap_flash_ms) > 0 &&
+          (millis() - id(g_tap_flash_ms)) < 500) {
+        it.filled_circle(16, 304, 5, ACCENT);
+      }
+
+font:
+  # bpp: 8 on the headline serif for the smoothest curves at large size
+  - file: "gfonts://Fraunces@700"
+    id: font_xl
+    size: 40
+    bpp: 8
+  - file: "gfonts://Fraunces@600"
+    id: font_sci
+    size: 24
+    bpp: 4
+  - file: "gfonts://Fraunces@500"
+    id: font_orn
+    size: 18
+    bpp: 4
+  - file: "gfonts://Fraunces@600"
+    id: font_lg
+    size: 32
+    bpp: 4
+  - file: "gfonts://IBM Plex Mono@400"
+    id: font_meta
+    size: 14
+    bpp: 4
+  - file: "gfonts://IBM Plex Mono@700"
+    id: font_pct
+    size: 20
+    bpp: 4
+
+# Expose state to HA as well (free, since the panel already talks API)
+sensor:
+  - platform: template
+    name: "${friendly_name} Confidence"
+    id: bird_confidence_sensor
+    lambda: 'return id(g_confidence);'
+    update_interval: 30s
+  - platform: uptime
+    name: "${friendly_name} Uptime"
+
+text_sensor:
+  - platform: template
+    name: "${friendly_name} Last Bird"
+    id: bird_last_name_sensor
+    lambda: 'return id(g_common_name);'
+    update_interval: 30s
+  - platform: template
+    name: "${friendly_name} Species Code"
+    lambda: 'return id(g_species_code);'
+    update_interval: 30s
