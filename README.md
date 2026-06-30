@@ -40,6 +40,8 @@ Adjust the IP addresses in `birdnet_panel.yaml` (the `api_url` substitution and 
 
 ## Setup
 
+> **New to ESPHome or this board?** Follow the step-by-step [Getting Started guide](docs/GETTING_STARTED.md) instead — it covers everything below in more detail, plus troubleshooting.
+
 1. **Install ESPHome** (2024.10.0 or newer):
    ```bash
    pip install esphome
